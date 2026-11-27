@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+class_demos/models/
+runs/
+.DS_Store
