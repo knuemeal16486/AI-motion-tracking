@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Can the recorded sound / cup motion predict the die? Compare every model against chance.
+"""Can the camera and the sound predict the die? Compare every model against chance.
 
   python analyze.py                      # data/ , writes data/report.md
   python analyze.py --data data_synthetic --perm 200
@@ -37,11 +37,10 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 FEATURE_SETS = {
     "audio": ("audio_",),
-    "imu": ("imu_",),
     "video": ("video_",),
-    "audio+imu+video": ("audio_", "imu_", "video_", "meta_"),
+    "audio+video": ("audio_", "video_", "meta_"),
     "start face only": ("start_",),
-    "all + start face": ("audio_", "imu_", "video_", "meta_", "start_"),
+    "audio+video + start face": ("audio_", "video_", "meta_", "start_"),
 }
 # scikit-learn 1.10 renamed C to alpha (= 1 / C); support both.
 _REG = {"alpha": 20.0} if "alpha" in inspect.signature(LogisticRegression).parameters else {"C": 0.05}
@@ -178,7 +177,7 @@ def main() -> None:
             cols = [i for i, k in enumerate(names) if k.startswith(prefixes) and not np.isnan(X[:, i]).all()]
             if not cols:
                 continue
-            if sname.startswith(("all + start", "start")) and not (starts > 0).any():
+            if "start" in sname and not (starts > 0).any():
                 continue
             for mname, model in MODELS.items():
                 acc, sd, pred = evaluate(X[:, cols], yt, model, folds, a.repeats)

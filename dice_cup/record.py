@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Record dice-cup trials: microphone + cup IMU (+ optional cup video), labelled by a top camera.
+"""Record dice-cup trials with a camera and a microphone only.
+
+One webcam does both jobs: it films the shake (saved as video) and, once the cup is lifted,
+reads the die to label the trial. A second camera can film the shake instead (--cup-camera).
 
 Per trial
-  READY      die on the table, top camera reads the start face
+  READY      die on the table, the camera reads the start face
   SPACE  ->  RECORDING   cover the die with the cup, shake, slam the cup down
-  SPACE  ->  REVEAL      lift the cup, top camera reads the result
+  SPACE  ->  REVEAL      lift the cup, the camera reads the result
   ENTER  save with the camera's reading    1-6  save with that face    X  discard
 
 Any time: L cycle shake level, R select the reading area, Q / Esc quit.
 
   python record.py --list-audio
   python record.py --camera 0 --audio-device 2 --level weak
-  python record.py --serial /dev/cu.usbserial-0001      # IMU over USB instead of Wi-Fi
+  python record.py --camera 0 --cup-camera 1        # side camera films the shake
 """
 from __future__ import annotations
 
@@ -25,13 +28,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from common import DEFAULT_DATA, FACES, LEVELS, list_trials, load_meta, new_trial_dir, save_imu, save_meta, write_wav
+from common import DEFAULT_DATA, FACES, LEVELS, list_trials, load_meta, new_trial_dir, save_meta, write_wav
 from die_reader import DieReader
-from imu_link import ImuReceiver
 
 WINDOW = "Dice cup recorder"
 FONT = cv2.FONT_HERSHEY_SIMPLEX
-YELLOW, NAVY, GREEN, RED, GRAY = (24, 197, 245), (61, 33, 20), (90, 190, 60), (70, 70, 225), (170, 170, 170)
+NAVY, GREEN, RED, GRAY = (61, 33, 20), (90, 190, 60), (70, 70, 225), (170, 170, 170)
 
 
 class AudioRecorder:
@@ -73,15 +75,41 @@ class AudioRecorder:
         self.stream.close()
 
 
+class VideoSink:
+    """Writes frames and their capture times for one trial."""
+
+    def __init__(self):
+        self.writer = None
+        self.times: list[float] = []
+        self.trial: Path | None = None
+
+    def open(self, trial: Path, frame: np.ndarray, fps: float) -> None:
+        h, w = frame.shape[:2]
+        self.writer = cv2.VideoWriter(str(trial / "cup_video.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
+                                      fps or 30, (w, h))
+        self.times, self.trial = [], trial
+
+    def write(self, frame: np.ndarray, t: float) -> None:
+        if self.writer is not None:
+            self.writer.write(frame)
+            self.times.append(t)
+
+    def close(self) -> None:
+        if self.writer is None:
+            return
+        self.writer.release()
+        self.writer = None
+        np.savetxt(self.trial / "cup_frames.csv", np.array(self.times), fmt="%.6f")
+
+
 class CupCamera:
-    """Optional second camera filming the cup; frames are written only while recording."""
+    """Optional second camera filming the shake, read in its own thread."""
 
     def __init__(self, index: int):
         self.cap = cv2.VideoCapture(index)
         self.cap.set(cv2.CAP_PROP_FPS, 60)
         self.latest: np.ndarray | None = None
-        self.writer = None
-        self.times: list[float] = []
+        self.sink = VideoSink()
         self.lock = threading.Lock()
         self.running = True
         threading.Thread(target=self._loop, daemon=True).start()
@@ -95,27 +123,16 @@ class CupCamera:
                 continue
             with self.lock:
                 self.latest = frame
-                if self.writer is not None:
-                    self.writer.write(frame)
-                    self.times.append(t)
+                self.sink.write(frame, t)
 
     def record(self, trial: Path) -> None:
         with self.lock:
-            frame = self.latest
-            if frame is None:
-                return
-            h, w = frame.shape[:2]
-            fps = self.cap.get(cv2.CAP_PROP_FPS) or 30
-            self.writer = cv2.VideoWriter(str(trial / "cup_video.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-            self.times = []
+            if self.latest is not None:
+                self.sink.open(trial, self.latest, self.cap.get(cv2.CAP_PROP_FPS))
 
-    def stop(self, trial: Path) -> None:
+    def stop(self) -> None:
         with self.lock:
-            if self.writer is None:
-                return
-            self.writer.release()
-            self.writer = None
-            np.savetxt(trial / "cup_frames.csv", np.array(self.times), fmt="%.6f")
+            self.sink.close()
 
     def close(self) -> None:
         self.running = False
@@ -129,16 +146,11 @@ def put(img, msg, y, color=NAVY, scale=0.6, x=16, thick=1):
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data", default=str(DEFAULT_DATA))
-    p.add_argument("--camera", type=int, default=0, help="top-down camera that reads the die")
-    p.add_argument("--no-camera", action="store_true", help="enter every result with keys 1-6")
-    p.add_argument("--cup-camera", type=int, default=None, help="optional camera filming the cup")
+    p.add_argument("--camera", type=int, default=0, help="camera above the table: films the shake, reads the die")
+    p.add_argument("--cup-camera", type=int, default=None, help="optional second camera that films the shake instead")
     p.add_argument("--audio-device", default=None, help="input name or index (see --list-audio)")
     p.add_argument("--list-audio", action="store_true")
     p.add_argument("--sr", type=int, default=48000)
-    p.add_argument("--no-audio", action="store_true")
-    p.add_argument("--udp", type=int, default=4210)
-    p.add_argument("--serial", default=None, help="read the IMU from this serial port instead of UDP")
-    p.add_argument("--no-imu", action="store_true")
     p.add_argument("--level", choices=LEVELS, default="medium")
     p.add_argument("--max-seconds", type=float, default=15.0, help="stop recording automatically after this")
     p.add_argument("--target", type=int, default=800, help="trial goal shown on screen")
@@ -151,14 +163,21 @@ def main() -> None:
 
     data = Path(a.data)
     device = int(a.audio_device) if a.audio_device and a.audio_device.isdigit() else a.audio_device
-    audio = None if a.no_audio else AudioRecorder(a.sr, device)
-    imu = None if a.no_imu else ImuReceiver(udp_port=a.udp, serial_port=a.serial).start()
-    cam = None if a.no_camera else cv2.VideoCapture(a.camera)
+    audio = AudioRecorder(a.sr, device)
+    cam = cv2.VideoCapture(a.camera)
+    cam.set(cv2.CAP_PROP_FPS, 60)
+    if not cam.isOpened():
+        raise SystemExit(f"camera {a.camera} did not open")
+    cam_fps = cam.get(cv2.CAP_PROP_FPS)
     cupcam = CupCamera(a.cup_camera) if a.cup_camera is not None else None
+    sink = VideoSink()  # used when the main camera films the shake
     reader = DieReader()
 
-    counts = Counter(load_meta(d).get("level", "medium") for d in list_trials(data)
-                     if load_meta(d).get("result_face") in FACES)
+    counts = Counter()
+    for d in list_trials(data):
+        m = load_meta(d)
+        if m.get("result_face") in FACES:
+            counts[m.get("level", "medium")] += 1
     level = a.level
     state = "ready"
     trial: Path | None = None
@@ -168,37 +187,31 @@ def main() -> None:
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     try:
         while True:
-            frame = None
-            if cam is not None:
-                ok, frame = cam.read()
-                if not ok:
-                    frame = None
-            if frame is None:
+            ok, frame = cam.read()
+            t_frame = time.monotonic()
+            if not ok:
                 frame = np.full((480, 640, 3), 40, np.uint8)
-                face = None
+            face = None
+            if state == "recording":
+                if cupcam is None:
+                    sink.write(frame, t_frame)  # no die reading while recording: keep the frame rate up
+                if t_frame - pending["t_start"] > a.max_seconds:
+                    state, msg = "stop", "auto-stopped"
+                view_src = frame
             else:
-                face, frame = reader.update(frame)
-
-            now = time.monotonic()
-            if state == "recording" and now - pending["t_start"] > a.max_seconds:
-                state, msg = "stop", "auto-stopped"
+                face, view_src = reader.update(frame)
 
             # ---------------------------------------------------------------- stop recording
             if state == "stop":
-                t_stop = time.monotonic()
-                pending["t_stop"] = t_stop
-                if audio:
-                    pending["audio_t0"], pending["audio"] = audio.stop()
-                if imu:
-                    pending["imu"] = imu.get_between(pending["t_start"] - 0.2, t_stop + 0.1)
-                if cupcam:
-                    cupcam.stop(trial)
+                pending["t_stop"] = time.monotonic()
+                pending["audio_t0"], pending["audio"] = audio.stop()
+                (cupcam.stop() if cupcam else sink.close())
                 reader.reset()
                 state = "reveal"
 
             # ---------------------------------------------------------------- draw
             h = 540
-            view = cv2.resize(frame, (int(frame.shape[1] * h / frame.shape[0]), h))
+            view = cv2.resize(view_src, (int(view_src.shape[1] * h / view_src.shape[0]), h))
             panel = np.full((h, 440, 3), (239, 248, 251), np.uint8)
             title = {"ready": "READY", "recording": "RECORDING", "reveal": "REVEAL"}[state]
             put(panel, title, 40, RED if state == "recording" else NAVY, 1.1, thick=2)
@@ -206,30 +219,23 @@ def main() -> None:
             total = sum(counts.values())
             put(panel, f"saved: {total}/{a.target}  " + " ".join(f"{lv[0]}{counts[lv]}" for lv in LEVELS), 110)
             put(panel, f"camera reads: {face or '-'}", 150, GREEN if face else GRAY, 0.8, thick=2)
-            if audio:
-                lv = min(1.0, audio.level * 20)
-                cv2.rectangle(panel, (16, 175), (16 + int(300 * lv), 190), GREEN, -1)
-                put(panel, "mic", 188, NAVY, 0.5, x=325)
-            if imu:
-                s = imu.latest()
-                txt = imu.error or (f"imu {imu.rate():.0f} Hz  |a| {np.linalg.norm(s[1:4]):.2f} g" if s is not None
-                                    else "imu: no data")
-                put(panel, txt, 215, RED if imu.error or s is None else NAVY, 0.5)
+            lv = min(1.0, audio.level * 20)
+            cv2.rectangle(panel, (16, 175), (16 + int(300 * lv), 190), GREEN, -1)
+            put(panel, "mic", 188, NAVY, 0.5, x=325)
             if cupcam and cupcam.latest is not None:
-                thumb = cv2.resize(cupcam.latest, (200, 150))
-                panel[230:380, 220:420] = thumb
-            y = 250
+                panel[210:360, 220:420] = cv2.resize(cupcam.latest, (200, 150))
+            y = 230
             if state == "ready":
                 for line in ["start face: " + str(face or "not read"), "", "SPACE  start recording",
                              "R  reading area", "Q  quit"]:
                     put(panel, line, y)
                     y += 26
             elif state == "recording":
-                put(panel, f"{now - pending['t_start']:.1f} s", y, RED, 1.0, thick=2)
-                for line in ["cover, shake, slam", "SPACE  stop"]:
+                put(panel, f"{t_frame - pending['t_start']:.1f} s", y, RED, 1.0, thick=2)
+                for line in ["cover, shake, slam", "keep the cup in view", "SPACE  stop"]:
                     y += 32
                     put(panel, line, y)
-            else:
+            elif state == "reveal":
                 for line in ["lift the cup", f"ENTER  save as {face}" if face else "ENTER  (no reading yet)",
                              "1-6  save as that face", "X  discard"]:
                     put(panel, line, y)
@@ -244,20 +250,19 @@ def main() -> None:
                 break
             if k == ord("l") and state != "recording":
                 level = LEVELS[(LEVELS.index(level) + 1) % len(LEVELS)]
-            elif k == ord("r") and cam is not None and state != "recording":
-                ok, raw = cam.read()
-                if ok:
-                    r = cv2.selectROI("select reading area", raw, False)
-                    cv2.destroyWindow("select reading area")
-                    reader.roi = tuple(int(v) for v in r) if r[2] and r[3] else None
-                    reader.reset()
+            elif k == ord("r") and state != "recording":
+                r = cv2.selectROI("select reading area", frame, False)
+                cv2.destroyWindow("select reading area")
+                reader.roi = tuple(int(v) for v in r) if r[2] and r[3] else None
+                reader.reset()
             elif k == ord(" ") and state == "ready":
                 trial = new_trial_dir(data)
                 pending = {"start_face": reader.stable, "t_start": time.monotonic()}
-                if audio:
-                    audio.record()
+                audio.record()
                 if cupcam:
                     cupcam.record(trial)
+                else:
+                    sink.open(trial, frame, cam_fps)
                 state, msg = "recording", ""
             elif k == ord(" ") and state == "recording":
                 state = "stop"
@@ -272,14 +277,12 @@ def main() -> None:
                     "start_face": pending.get("start_face"), "result_face": int(result),
                     "label_source": "manual" if manual else "camera", "camera_face": reader.stable,
                     "t_start": pending["t_start"], "t_stop": pending["t_stop"], "channels": [],
+                    "video_source": "cup_camera" if cupcam else "main_camera",
                 }
-                if audio and pending.get("audio") is not None and len(pending["audio"]):
+                if pending.get("audio_t0") is not None and len(pending["audio"]):
                     write_wav(trial / "audio.wav", pending["audio"], a.sr)
                     meta.update(audio_t0=pending["audio_t0"], audio_sr=a.sr)
                     meta["channels"].append("audio")
-                if imu and len(pending.get("imu", [])):
-                    save_imu(trial / "imu.csv", pending["imu"])
-                    meta["channels"].append("imu")
                 if (trial / "cup_video.mp4").exists():
                     meta["channels"].append("cup_video")
                 save_meta(trial, meta)
@@ -293,16 +296,15 @@ def main() -> None:
                 state, trial, pending = "ready", None, {}
                 reader.reset()
     finally:
+        if state == "recording":
+            audio.stop()
+            (cupcam.stop() if cupcam else sink.close())
         if state in ("recording", "reveal") and trial is not None:
             shutil.rmtree(trial, ignore_errors=True)  # unsaved trial
-        if audio:
-            audio.close()
-        if imu:
-            imu.stop()
+        audio.close()
         if cupcam:
             cupcam.close()
-        if cam is not None:
-            cam.release()
+        cam.release()
         cv2.destroyAllWindows()
 
 

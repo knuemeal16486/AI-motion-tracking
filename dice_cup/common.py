@@ -3,9 +3,8 @@
 One trial = one folder under <data>/trials/NNNN/ holding
   meta.json          labels and timing (all times are the Mac's time.monotonic() seconds)
   audio.wav          mono int16 microphone recording
-  imu.csv            t, ax, ay, az (g), gx, gy, gz (deg/s) from the cup's MPU6050
-  cup_video.mp4      optional second camera filming the cup
-  cup_frames.csv     optional capture time of each video frame
+  cup_video.mp4      camera footage of the shake (the top camera, or a second one)
+  cup_frames.csv     capture time of each video frame
   features.json      cache written by features.py
 """
 from __future__ import annotations
@@ -21,11 +20,6 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_DATA = HERE / "data"
 LEVELS = ["weak", "medium", "strong"]
 FACES = [1, 2, 3, 4, 5, 6]
-
-# MPU6050 set to +-16 g and +-2000 deg/s by firmware/cup_imu/cup_imu.ino
-ACC_LSB_PER_G = 2048.0
-GYRO_LSB_PER_DPS = 16.4
-IMU_HEADER = "t,ax,ay,az,gx,gy,gz"
 
 
 def opposite(face: int) -> int:
@@ -95,14 +89,10 @@ def read_wav(path: Path) -> tuple[np.ndarray, int]:
     return x, sr
 
 
-# ----------------------------------------------------------------------------- imu
-def save_imu(path: Path, arr: np.ndarray) -> None:
-    np.savetxt(path, arr, delimiter=",", header=IMU_HEADER, comments="", fmt="%.6f")
-
-
-def load_imu(path: Path) -> np.ndarray | None:
-    """(N, 7) array: t, ax, ay, az [g], gx, gy, gz [deg/s]. None if missing or empty."""
+# ----------------------------------------------------------------------------- video
+def load_frame_times(trial: Path) -> np.ndarray | None:
+    path = trial / "cup_frames.csv"
     if not path.exists():
         return None
-    arr = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
-    return arr if arr.size else None
+    ts = np.loadtxt(path, ndmin=1)
+    return ts if ts.size else None

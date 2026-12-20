@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Turn one recorded trial into a flat dict of numbers for analyze.py.
+"""Turn one recorded trial into a flat dict of numbers for analyze.py. Camera and sound only.
 
 Groups (by name prefix)
   audio_  rattling during the shake, and the final impacts while the die settles
-  imu_    how the cup was shaken, its last swing, the slam, and its tilt afterwards
-  video_  motion energy of the optional cup camera
+  video_  how the cup moved on camera: shake speed and rhythm, its last swing, the stop
   start_  the face that was up before shaking (only to test "weak shake keeps the start face")
   meta_   shake level the operator chose
 
-Everything is lined up on the slam: the moment the cup hits the table.
+Everything is lined up on the slam: the moment the cup hits the table, found from the sound
+(the last loud impact) and, without sound, from the video (when the cup stops moving).
 
 Print one trial:  python features.py data/trials/0001
 """
@@ -20,15 +20,16 @@ from pathlib import Path
 
 import numpy as np
 
-from common import FACES, LEVELS, load_imu, load_meta, read_wav
+from common import FACES, LEVELS, load_frame_times, load_meta, read_wav
 
-SLAM_G = 2.5            # |a| - 1 g above this counts as a hard impact on the cup
+SLAM_LOUDNESS = 0.6     # the slam is the last impact at least this loud relative to the loudest
 SETTLE_BEFORE = 0.25    # seconds of audio kept before the slam
 SETTLE_AFTER = 1.25     # ... and after it, while the die stops
+FLOW_SIZE = (160, 120)  # optical flow runs on frames shrunk to this size
+FLOW_MIN_PX = 0.5       # pixels moving less than this per frame count as still
 N_MELS = 32
 N_CHUNKS = 4
-FEATURES_VERSION = 2
-
+FEATURES_VERSION = 3
 
 # ----------------------------------------------------------------------------- signal helpers
 def mel_filterbank(sr: int, n_fft: int, n_mels: int, fmin: float = 50.0, fmax: float | None = None) -> np.ndarray:
@@ -101,24 +102,22 @@ def dominant_freq(t: np.ndarray, y: np.ndarray, fmin: float = 0.5, fmax: float =
 
 
 # ----------------------------------------------------------------------------- slam
-def find_slam(meta: dict, imu: np.ndarray | None, audio: np.ndarray | None, sr: int | None) -> tuple[float, str]:
-    """Time the cup hit the table: the last hard impact on the IMU, else the loudest audio moment."""
+def find_slam(meta: dict, audio: np.ndarray | None, sr: int | None, track: dict | None) -> tuple[float, str]:
+    """Time the cup hit the table: the last loud impact in the sound, else when the video goes still."""
     t_start, t_stop = meta["t_start"], meta["t_stop"]
-    if imu is not None and len(imu) > 10:
-        t = imu[:, 0]
-        dev = np.abs(np.linalg.norm(imu[:, 1:4], axis=1) - 1.0)
-        inside = (t >= t_start) & (t <= t_stop)
-        hard = np.where(inside & (dev > SLAM_G))[0]
-        if len(hard):
-            near = np.where(np.abs(t - t[hard[-1]]) < 0.05)[0]
-            return float(t[near[np.argmax(dev[near])]]), "imu"
-        if inside.any():
-            idx = np.where(inside)[0]
-            return float(t[idx[np.argmax(dev[idx])]]), "imu_max"
-    if audio is not None and sr:
+    if audio is not None and sr and len(audio):
         env, fs = envelope(audio, sr)
-        if len(env):
-            return float(meta["audio_t0"] + (np.argmax(env) + 0.5) * fs), "audio"
+        t_env = meta["audio_t0"] + (np.arange(len(env)) + 0.5) * fs
+        inside = (t_env >= t_start) & (t_env <= t_stop)
+        pk = peaks(env, fs)
+        pk = pk[inside[pk]]
+        if len(pk):
+            loud = pk[env[pk] >= SLAM_LOUDNESS * env[pk].max()]
+            return float(t_env[loud[-1]]), "audio"
+    if track is not None and len(track["t"]) > 5:
+        moving = np.where(track["area"] > 0.01)[0]
+        if len(moving):
+            return float(track["t"][moving[-1]]), "video"
     return float(t_stop - 1.0), "guess"
 
 
@@ -171,85 +170,82 @@ def audio_features(meta: dict, x: np.ndarray, sr: int, slam: float) -> dict:
     return f
 
 
-def imu_features(meta: dict, imu: np.ndarray, slam: float) -> dict:
-    f: dict[str, float] = {}
-    t, a, g = imu[:, 0], imu[:, 1:4], imu[:, 4:7]
-    amag = np.linalg.norm(a, axis=1)
-    dev = np.abs(amag - 1.0)
-    gmag = np.linalg.norm(g, axis=1)
-
-    shake = (t >= meta["t_start"]) & (t < slam - 0.3)
-    if shake.sum() > 10:
-        f["imu_shake_dur"] = float(t[shake][-1] - t[shake][0])
-        f["imu_shake_acc_rms"] = float(np.sqrt(np.mean(dev[shake] ** 2)))
-        f["imu_shake_gyro_rms"] = float(np.sqrt(np.mean(gmag[shake] ** 2)))
-        # |a| oscillates at twice the shake rate, so use the axis that moves most.
-        main_axis = int(np.argmax(a[shake].var(axis=0)))
-        f["imu_shake_freq"] = dominant_freq(t[shake], a[shake, main_axis])
-        # Dice hitting the cup wall: sharp spikes on top of the slow hand motion.
-        dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.002
-        w = max(3, int(0.05 / dt))
-        hp = np.abs(amag - np.convolve(amag, np.ones(w) / w, mode="same"))
-        f["imu_shake_hits"] = float(len(peaks(hp[shake], dt, ratio=4.0, min_gap_s=0.02)))
-
-    pre = (t >= slam - 0.5) & (t < slam - 0.02)  # the last swing before the slam
-    if pre.sum() > 5:
-        for k, name in enumerate("xyz"):
-            f[f"imu_pre_a{name}"] = float(a[pre, k].mean())
-            f[f"imu_pre_g{name}"] = float(g[pre, k].mean())
-        f["imu_pre_gyro_rms"] = float(np.sqrt(np.mean(gmag[pre] ** 2)))
-
-    near = np.abs(t - slam) < 0.05
-    if near.any():
-        f["imu_slam_peak"] = float(dev[near].max())
-
-    jitter = (t > slam + 0.02) & (t < slam + 0.6)  # die settling, felt through the cup
-    if jitter.sum() > 5:
-        f["imu_post_jitter"] = float(np.std(amag[jitter]))
-        f["imu_post_gyro_rms"] = float(np.sqrt(np.mean(gmag[jitter] ** 2)))
-
-    rest = (t > slam + 0.3) & (t < slam + 1.0)
-    if rest.sum() > 5:
-        ax, ay, az = a[rest].mean(axis=0)
-        f["imu_rest_roll"] = float(np.degrees(np.arctan2(ay, az)))
-        f["imu_rest_pitch"] = float(np.degrees(np.arctan2(-ax, np.hypot(ay, az))))
-    return f
-
-
-def video_features(trial: Path, slam: float) -> dict:
-    vid, ts_path = trial / "cup_video.mp4", trial / "cup_frames.csv"
-    if not (vid.exists() and ts_path.exists()):
-        return {}
+def video_track(trial: Path) -> dict | None:
+    """Per-frame cup motion from dense optical flow: velocity (px/s) of the moving pixels."""
+    vid, ts = trial / "cup_video.mp4", load_frame_times(trial)
+    if ts is None or not vid.exists():
+        return None
     import cv2
 
-    ts = np.loadtxt(ts_path, ndmin=1)
     cap = cv2.VideoCapture(str(vid))
-    energy, prev = [], None
-    for _ in range(len(ts)):
+    rows, prev, prev_t = [], None, None
+    for t in ts:
         ok, frame = cap.read()
         if not ok:
             break
-        small = cv2.cvtColor(cv2.resize(frame, (160, 120)), cv2.COLOR_BGR2GRAY).astype(np.float32)
-        energy.append(0.0 if prev is None else float(np.mean(np.abs(small - prev))))
-        prev = small
+        cur = cv2.cvtColor(cv2.resize(frame, FLOW_SIZE), cv2.COLOR_BGR2GRAY)
+        if prev is not None and t > prev_t:
+            flow = cv2.calcOpticalFlowFarneback(prev, cur, None, 0.5, 2, 9, 2, 5, 1.1, 0)
+            mag = np.hypot(flow[..., 0], flow[..., 1])
+            moving = mag > FLOW_MIN_PX
+            dt = t - prev_t
+            if moving.sum() >= 20:
+                vx, vy = flow[..., 0][moving].mean() / dt, flow[..., 1][moving].mean() / dt
+            else:
+                vx = vy = 0.0
+            rows.append((t, vx, vy, float(moving.mean())))
+        prev, prev_t = cur, t
     cap.release()
-    n = len(energy)
-    if n < 5:
-        return {}
-    ts, e = ts[:n], np.array(energy)
+    if len(rows) < 5:
+        return None
+    arr = np.array(rows)
+    return {"t": arr[:, 0], "vx": arr[:, 1], "vy": arr[:, 2], "area": arr[:, 3],
+            "speed": np.hypot(arr[:, 1], arr[:, 2])}
+
+
+def video_features(meta: dict, track: dict, slam: float) -> dict:
     f: dict[str, float] = {}
-    for name, m in {"shake": ts < slam - 0.3, "pre": (ts >= slam - 0.5) & (ts < slam),
-                    "post": (ts > slam + 0.05) & (ts < slam + 1.0)}.items():
-        f[f"video_motion_{name}"] = float(e[m].mean()) if m.any() else float("nan")
+    t, vx, vy, sp, area = track["t"], track["vx"], track["vy"], track["speed"], track["area"]
+
+    shake = (t >= meta["t_start"]) & (t < slam - 0.15) & (area > 0.01)
+    if shake.sum() > 5:
+        ts = t[shake]
+        f["video_shake_dur"] = float(slam - ts[0])
+        f["video_shake_speed_rms"] = float(np.sqrt(np.mean(sp[shake] ** 2)))
+        f["video_shake_area"] = float(area[shake].mean())
+        main = vx if np.var(vx[shake]) >= np.var(vy[shake]) else vy  # the axis the hand shakes along
+        f["video_shake_freq"] = dominant_freq(ts, main[shake])
+        sign = np.sign(main[shake])
+        f["video_shake_reversals"] = float(np.sum(sign[1:] * sign[:-1] < 0) / max(ts[-1] - ts[0], 1e-3))
+
+    pre = (t >= slam - 0.4) & (t < slam)  # the last swing before the slam
+    if pre.sum() >= 2:
+        mx, my = float(vx[pre].mean()), float(vy[pre].mean())
+        f["video_pre_vx"], f["video_pre_vy"] = mx, my
+        f["video_pre_speed"] = float(sp[pre].mean())
+        ang = np.arctan2(my, mx)
+        f["video_pre_dir_cos"], f["video_pre_dir_sin"] = float(np.cos(ang)), float(np.sin(ang))
+        last = np.where(pre)[0][-1]
+        f["video_last_vx"], f["video_last_vy"] = float(vx[last]), float(vy[last])
+
+    before = (t >= slam - 0.15) & (t < slam)
+    after = (t > slam + 0.05) & (t < slam + 0.25)
+    if before.any() and after.any():
+        f["video_slam_decel"] = float(sp[before].max() - sp[after].mean())
+
+    post = (t > slam + 0.1) & (t < slam + 1.0)  # cup wobble / hand still on the cup
+    if post.any():
+        f["video_post_area"] = float(area[post].mean())
+        f["video_post_speed"] = float(sp[post].mean())
     return f
 
 
 # ----------------------------------------------------------------------------- entry points
 def compute(trial: Path) -> dict:
     meta = load_meta(trial)
-    imu = load_imu(trial / "imu.csv")
     audio, sr = (read_wav(trial / "audio.wav") if (trial / "audio.wav").exists() else (None, None))
-    slam, src = find_slam(meta, imu, audio, sr)
+    track = video_track(trial)
+    slam, src = find_slam(meta, audio, sr, track)
 
     f: dict[str, float] = {"meta_level": float(LEVELS.index(meta.get("level", "medium")))}
     start = meta.get("start_face")
@@ -257,9 +253,8 @@ def compute(trial: Path) -> dict:
         f[f"start_is_{face}"] = float(start == face) if start in FACES else float("nan")
     if audio is not None and len(audio):
         f.update(audio_features(meta, audio, sr, slam))
-    if imu is not None and len(imu) > 10:
-        f.update(imu_features(meta, imu, slam))
-    f.update(video_features(trial, slam))
+    if track is not None:
+        f.update(video_features(meta, track, slam))
     f["_slam_from_" + src] = 1.0  # bookkeeping, not used as a feature
     return f
 
