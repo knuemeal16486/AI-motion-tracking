@@ -4,3 +4,5 @@ __pycache__/
 class_demos/models/
 runs/
 .DS_Store
+dice_cup/data/
+dice_cup/data_*/
